@@ -48,12 +48,53 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Tried in order; the first that responds wins. OpenRouter model IDs drift —
-# verify against https://openrouter.ai/models if all three start failing.
+# --- which provider, and which models ------------------------------------
+#
+# Velona. A provider is three facts — where the POST goes, what key signs
+# it, and what the model is called — and all three live in .env, so moving
+# again is a config edit rather than a code edit.
+#
+#   LLM_URL        the provider's inference endpoint, in full
+#   LLM_API_KEY    its key
+#   LLM_MODELS     comma-separated model IDs, tried in order
+#   LLM_TIMEOUT    seconds to wait for one generation, default 60
+#
+# NOT the OpenAI SDK any more. Velona calls itself OpenAI-compatible, and it
+# is not, in three ways that each break the SDK:
+#
+#     path       /gateway/v1/inference/run   not  /v1/chat/completions
+#     input      "turns"                     not  "messages"
+#     output     data.output                 not  choices[0].message.content
+#
+# The SDK builds the path and parses `choices` itself, so no base_url makes
+# it work. Hence a plain httpx POST below — fewer moving parts anyway, since
+# this only ever sends one user turn.
+#
+# LLM_URL is a FULL url, not a base: there is no convention left to append.
+LLM_URL = os.getenv(
+    "LLM_URL", "https://velona.in/gateway/v1/inference/run"
+)
+
+# Generation takes seconds, and httpx defaults to a 5s timeout — which would
+# turn every slow answer into a failure and silently fall through to the next
+# model in the list.
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60"))
+
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+
+# Tried in order; the first that responds wins. Three, not one, because a
+# provider taking a model offline should degrade the answer rather than
+# remove it.
+# Velona namespaces models as vendor/model. Confirmed against their own
+# sample, which posts "openai/gpt-4o-mini".
 MODELS = [
-    "openai/gpt-4o-mini",
-    "google/gemini-2.5-flash",
-    "meta-llama/llama-3.3-70b-instruct",
+    m.strip()
+    for m in os.getenv(
+        "LLM_MODELS",
+        "openai/gpt-4o-mini,google/gemini-2.5-flash,"
+        "meta-llama/llama-3.3-70b-instruct",
+    ).split(",")
+    if m.strip()
 ]
 
 MAX_CHUNK_CHARS = 1400   # caps cost; the longest observed chunk was ~935 words
@@ -128,26 +169,72 @@ def _build_context(chunks):
     return "\n\n".join(parts)
 
 
+def _extract(payload: dict) -> str:
+    """Pull the generated text out of whatever shape came back.
+
+    Velona documents data.output. The other two shapes are here because a
+    gateway fronting 300+ models often passes an upstream body through
+    unchanged, and discovering that at 2am via a TypeError on NoneType is
+    worse than three lines of lookup.
+    """
+    data = payload.get("data")
+    if isinstance(data, str):                              # data IS the text
+        return data
+    if not isinstance(data, dict):
+        data = {}
+    if isinstance(data.get("output"), str):                # documented shape
+        return data["output"]
+    if isinstance(payload.get("output"), str):             # unwrapped
+        return payload["output"]
+    choices = payload.get("choices") or data.get("choices") or []
+    if choices:                                            # OpenAI passthrough
+        return (choices[0].get("message") or {}).get("content") or ""
+    return ""
+
+
 def _call_llm(prompt):
     """Try each model in order. Returns (text, model_used) or (None, None)."""
     import time
 
-    from openai import OpenAI
+    import httpx
 
-    client = OpenAI(
-        api_key=os.environ["OPENROUTER_API_KEY"],
-        base_url="https://openrouter.ai/api/v1",
-    )
+    # Checked here rather than letting os.environ[...] raise: a KeyError
+    # inside a request surfaces as a bare 500 with no hint of what is wrong,
+    # and "the chatbot stopped answering" after a provider switch is exactly
+    # the moment you want the message to say which variable is missing.
+    if not LLM_API_KEY:
+        raise RuntimeError("No LLM key. Set LLM_API_KEY in .env.")
+
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+
     for model in MODELS:
         started = time.time()
         try:
-            response = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=MAX_TOKENS,
+            # max_tokens is NOT in Velona's documented sample. It is sent
+            # anyway because it is this project's only cap on generation
+            # cost, and gateways normally ignore fields they don't know.
+            # If every model starts returning 400, drop this line first —
+            # and know that answers get longer and dearer when you do.
+            response = httpx.post(
+                LLM_URL,
+                headers=headers,
+                json={
+                    "model": model,
+                    "turns": [{"role": "user", "content": prompt}],
+                    "max_tokens": MAX_TOKENS,
+                },
+                timeout=LLM_TIMEOUT,
             )
+            response.raise_for_status()
+            text = _extract(response.json()).strip()
+            if not text:
+                # A 200 with nothing usable in it. Falling through to the
+                # next model is right, but it must not look like success.
+                raise ValueError(
+                    f"empty answer; keys were {sorted(response.json())}"
+                )
             print(f"[timing] generation      = {time.time() - started:.2f}s  ({model})")
-            return response.choices[0].message.content.strip(), model
+            return text, model
         except Exception as exc:
             print(f"[WARN] {model} failed after "
                   f"{time.time() - started:.2f}s: {exc}")
@@ -263,10 +350,11 @@ async def answer_query(query, history=None, on_stage=None):
         on_stage("generating")
 
     # to_thread, not a direct call: generate_answer blocks on an HTTP request
-    # to OpenRouter for seconds. Called inline it freezes the event loop, which
-    # means the "generating" event just queued never reaches the SSE client
-    # until after the answer is already finished — the progress bar would jump
-    # straight from "scoring" to done, skipping the stage it is reporting.
+    # to the LLM provider for seconds. Called inline it freezes the event
+    # loop, which means the "generating" event just queued never reaches the
+    # SSE client until after the answer is already finished — the progress
+    # bar would jump straight from "scoring" to done, skipping the stage it
+    # is reporting.
     # Falls back to the original when score_query did not supply one, so an
     # older caller or a stubbed result still works.
     asked = result.get("query_used") or query

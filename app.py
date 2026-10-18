@@ -53,6 +53,21 @@ ENDPOINTS
     GET  /conversations/{id}    full transcript, for resuming
     DELETE /conversations/{id}  forget one
     GET  /docs                  interactive Swagger UI
+
+    GET  /desk/health           is the timetable MCP server reachable?
+    POST /desk/chat             timetable and faculty availability
+    *    /desk/appointments/... appointment booking, forwarded to tt_mcp
+
+FACULTY DESK
+------------
+/desk/* is a second assistant with its own contract: it answers from the
+class timetable via an MCP server (tt_mcp), and returns a LIST of renderable
+messages rather than one answer with sources and a confidence band.
+
+It cannot share /chat with the RAG pipeline for exactly that reason — same
+word, different response shape — so it lives under a prefix. It shares no
+state with anything above: no models, no vector store, no conversation
+history.
 """
 
 import asyncio
@@ -93,6 +108,27 @@ async def lifespan(app: FastAPI):
     import conversations
     conversations.init()
 
+    # Same: creates events.db and the poster directory. Kept here rather than
+    # at import time so all startup work happens in one place.
+    import events_admin
+    events_admin.init_db()
+
+    # Opens the MCP session to the timetable server so a wrong MCP_URL shows
+    # up here rather than on a student's first question. Deliberately not
+    # fatal: /desk/chat reconnects on demand, and there is no reason for the
+    # admissions chatbot to refuse to start because a timetable server is
+    # down.
+    import desk
+    try:
+        await desk.warm_bridge()
+    except Exception as exc:
+        # The comment above says this is not fatal, so it has to actually not
+        # be fatal. An exception raised in the lifespan aborts startup — the
+        # whole API, /chat included, never binds. A timetable server being
+        # down must not take the admissions chatbot with it.
+        print(f"[WARN] faculty desk unavailable at startup: {exc}")
+        print("       /desk/* will reconnect on demand; everything else is fine")
+
     # --- weekly data refresh, in-process so it works on any platform ---
     #
     # Sunday 03:00 Asia/Kolkata — the timezone is pinned in scheduler.py, so
@@ -112,6 +148,16 @@ async def lifespan(app: FastAPI):
     # --- shutdown ---
     if getattr(app.state, "scheduler", None):
         app.state.scheduler.shutdown(wait=False)
+
+    import desk
+    try:
+        await desk.close_bridge()
+    except Exception as exc:
+        # Shutdown is not a place to raise. If warm_bridge() failed there may
+        # be no bridge to close, and a noisy traceback on Ctrl-C only obscures
+        # whatever actually went wrong.
+        print(f"[WARN] faculty desk did not close cleanly: {exc}")
+
     print("shutting down")
 
 
@@ -129,8 +175,7 @@ app = FastAPI(
 #
 # Defaults to "*" so `npm run dev` against a local backend needs no setup. In
 # deployment SET IT. /chat spends money on every request, and a public API any
-# site may call is someone else's free OpenRouter credit — paid for with your
-# key.
+# site may call is someone else's free LLM credit — paid for with your key.
 #
 # Vercel gives each deployment its own preview URL, so add the ones you
 # actually use. A regex would cover them all at once, but allow_origin_regex
@@ -144,7 +189,11 @@ ALLOWED_ORIGINS = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST", "DELETE"],
+    # PATCH is for the events admin portal, which sends a single changed field
+    # rather than the whole record. Without it here the browser's preflight is
+    # rejected and the failure surfaces as an opaque CORS error rather than a
+    # 405, which is a much harder thing to diagnose.
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -583,6 +632,62 @@ async def delete_conversation(conversation_id: str):
 import whatsapp  # noqa: E402
 
 app.include_router(whatsapp.router)
+
+
+# ---------------------------------------------------------------------------
+# Events board
+# ---------------------------------------------------------------------------
+# Public feed at /events, admin API under /admin/*. Owns its own SQLite file
+# and uploads directory — nothing here touches the conversation store or
+# either vector store.
+#
+# init_db() runs in the lifespan handler above, next to conversations.init().
+#
+# Registered BEFORE gradio_app.py mounts Gradio at "/". A Starlette Mount on
+# "/" matches every path, and routing is first-match-wins in registration
+# order — so a router included after that mount would never be reached.
+import events_admin  # noqa: E402
+
+app.include_router(events_admin.router)
+
+
+# ---------------------------------------------------------------------------
+# Knowledge base admin
+# ---------------------------------------------------------------------------
+# The upload/delete operations that previously existed only inside the Gradio
+# Data tab, exposed over HTTP for the portal's Knowledge base tab. Behind the
+# same login as the events board — it imports events_admin.current_admin, so
+# there is one token check, not two.
+import documents_admin  # noqa: E402
+
+app.include_router(documents_admin.router)
+
+
+# ---------------------------------------------------------------------------
+# Faculty desk
+# ---------------------------------------------------------------------------
+# Timetable and faculty availability, read from the tt_mcp server over MCP.
+# Routed under /desk because the RAG pipeline already owns /chat and the two
+# return different shapes — see the note in the module docstring.
+#
+# warm_bridge() and close_bridge() run in the lifespan handler above. Like the
+# events board, this is registered BEFORE gradio_app.py mounts Gradio at "/",
+# since a Mount on "/" matches everything and routing is first-match-wins.
+import desk  # noqa: E402
+
+app.include_router(desk.router)
+
+
+# ---------------------------------------------------------------------------
+# Faculty desk: booking
+# ---------------------------------------------------------------------------
+# /desk/appointments/* is forwarded unchanged to the tt_mcp booking service
+# (BOOKING_URL, default http://127.0.0.1:8000), which owns the appointments
+# database and sends the emails. Same reason as above for registering it here,
+# before gradio_app.py mounts Gradio at "/".
+import desk_booking  # noqa: E402
+
+app.include_router(desk_booking.router)
 
 
 if __name__ == "__main__":
